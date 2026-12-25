@@ -18,6 +18,7 @@ func TestProviderGeneratesConfigurationAndUpdatesAllowlist(t *testing.T) {
 	config := traefik_cone.CreateConfig()
 	// keep expiration short to avoid long-lived state during tests
 	config.Expiration = "1s"
+	config.Tokens = testTokens()
 
 	provider, err := traefik_cone.New(context.Background(), config, "test")
 	if err != nil {
@@ -73,9 +74,9 @@ func TestProviderGeneratesConfigurationAndUpdatesAllowlist(t *testing.T) {
 	}
 
 	// Initial allowlist should contain 127.0.0.1
-	mw, ok := cfg1.HTTP.Middlewares["middleware"]
+	mw, ok := cfg1.HTTP.Middlewares["middleware-games"]
 	if !ok || mw == nil || mw.IPWhiteList == nil {
-		t.Fatalf("middleware 'middleware' missing or malformed: %#v", cfg1.HTTP.Middlewares)
+		t.Fatalf("middleware 'middleware-games' missing or malformed: %#v", cfg1.HTTP.Middlewares)
 	}
 	if !contains(mw.IPWhiteList.SourceRange, "127.0.0.1") {
 		t.Fatalf("expected initial allowlist to contain 127.0.0.1, got %v", mw.IPWhiteList.SourceRange)
@@ -83,7 +84,7 @@ func TestProviderGeneratesConfigurationAndUpdatesAllowlist(t *testing.T) {
 
 	// Make an HTTP request to the provider's server to add a new IP via X-Real-IP
 	client := &http.Client{Timeout: 2 * time.Second}
-	req, err := http.NewRequest("GET", srvURL, nil)
+	req, err := http.NewRequest("GET", srvURL+"?token="+gamesToken, nil)
 	if err != nil {
 		t.Fatalf("failed to create request: %v", err)
 	}
@@ -117,9 +118,9 @@ func TestProviderGeneratesConfigurationAndUpdatesAllowlist(t *testing.T) {
 		t.Fatalf("missing HTTP configuration in updated payload: %#v", cfg2)
 	}
 
-	mw2, ok := cfg2.HTTP.Middlewares["middleware"]
+	mw2, ok := cfg2.HTTP.Middlewares["middleware-games"]
 	if !ok || mw2 == nil || mw2.IPWhiteList == nil {
-		t.Fatalf("middleware 'middleware' missing or malformed in updated config: %#v", cfg2.HTTP.Middlewares)
+		t.Fatalf("middleware 'middleware-games' missing or malformed in updated config: %#v", cfg2.HTTP.Middlewares)
 	}
 
 	if !contains(mw2.IPWhiteList.SourceRange, newIP) {
@@ -130,6 +131,7 @@ func TestProviderGeneratesConfigurationAndUpdatesAllowlist(t *testing.T) {
 func TestProviderPersistsAllowlistToFile(t *testing.T) {
 	config := traefik_cone.CreateConfig()
 	config.Expiration = "1s"
+	config.Tokens = testTokens()
 	f, err := os.CreateTemp("", "traefik-cone-*.json")
 	if err != nil {
 		t.Fatal(err)
@@ -163,7 +165,7 @@ func TestProviderPersistsAllowlistToFile(t *testing.T) {
 	}
 
 	newIP := "4.5.6.7"
-	req, err := http.NewRequest("GET", payload.Configuration.HTTP.Services["service"].LoadBalancer.Servers[0].URL, nil)
+	req, err := http.NewRequest("GET", payload.Configuration.HTTP.Services["service"].LoadBalancer.Servers[0].URL+"?token="+gamesToken, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -190,6 +192,86 @@ func TestProviderPersistsAllowlistToFile(t *testing.T) {
 	}
 	if !strings.Contains(string(data), newIP) {
 		t.Fatalf("expected persisted file to contain %s, got %s", newIP, string(data))
+	}
+}
+
+const (
+	allToken   = "all-token-0123456789"
+	mediaToken = "media-token-0123456789"
+	gamesToken = "games-token-0123456789"
+)
+
+func testTokens() []traefik_cone.Token {
+	return []traefik_cone.Token{
+		{Token: allToken, Groups: []string{"admin", "media", "games"}},
+		{Token: mediaToken, Groups: []string{"media", "games"}},
+		{Token: gamesToken, Groups: []string{"games"}},
+	}
+}
+
+func TestTokensGrantOnlyTheirGroups(t *testing.T) {
+	config := traefik_cone.CreateConfig()
+	config.Tokens = testTokens()
+
+	provider, err := traefik_cone.New(context.Background(), config, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfgChan := make(chan json.Marshaler)
+	if err := provider.Provide(cfgChan); err != nil {
+		t.Fatal(err)
+	}
+	defer provider.Stop()
+
+	receive := func() *dynamic.Configuration {
+		select {
+		case m := <-cfgChan:
+			return m.(*dynamic.JSONPayload).Configuration
+		case <-time.After(2 * time.Second):
+			t.Fatal("timeout waiting for configuration")
+			return nil
+		}
+	}
+	url := receive().HTTP.Services["service"].LoadBalancer.Servers[0].URL
+
+	unlock := func(token, ip string) int {
+		req, err := http.NewRequest("GET", url+"?token="+token, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("X-Real-IP", ip)
+		resp, err := (&http.Client{Timeout: 2 * time.Second}).Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		return resp.StatusCode
+	}
+
+	for _, token := range []string{"", "wrong-token-0123456789"} {
+		if status := unlock(token, "1.1.1.1"); status != http.StatusUnauthorized {
+			t.Fatalf("token %q: got status %d", token, status)
+		}
+	}
+
+	for _, tc := range []struct {
+		token, ip string
+		groups    []string
+	}{
+		{allToken, "1.0.0.1", []string{"admin", "games", "media"}},
+		{mediaToken, "1.0.0.2", []string{"games", "media"}},
+		{gamesToken, "1.0.0.3", []string{"games"}},
+	} {
+		unlock(tc.token, tc.ip)
+		cfg := receive()
+		for _, group := range []string{"admin", "games", "media"} {
+			want := contains(tc.groups, group)
+			name := "middleware-" + group
+			if contains(cfg.HTTP.Middlewares[name].IPWhiteList.SourceRange, tc.ip) != want ||
+				contains(cfg.TCP.Middlewares[name].IPWhiteList.SourceRange, tc.ip) != want {
+				t.Errorf("%s in %s: want %v", tc.ip, group, want)
+			}
+		}
 	}
 }
 

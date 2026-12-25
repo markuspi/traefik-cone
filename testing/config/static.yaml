@@ -10,6 +10,12 @@ providers:
   plugin:
     traefik-cone:
       expiration: 24h
+      # for local testing only
+      tokens:
+        - token: "local-all-token-0123456789"
+          groups: [media, games]
+        - token: "local-games-token-0123456789"
+          groups: [games]
       persistenceFilepath: /tmp/traefik-cone.json
   file:
     directory: /config/dynamic

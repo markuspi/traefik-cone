@@ -2,6 +2,7 @@ package traefik_cone
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -9,7 +10,9 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"regexp"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/traefik/genconf/dynamic"
@@ -21,7 +24,18 @@ type Config struct {
 	Expiration string `json:"expiration,omitempty"`
 	// PersistenceFilepath is the optional path where the allowlist is persisted.
 	PersistenceFilepath string `json:"persistenceFilepath,omitempty"`
+	// Tokens are the accepted unlock tokens.
+	Tokens []Token `json:"tokens,omitempty"`
 }
+
+// Token grants access to a set of groups.
+type Token struct {
+	Token  string   `json:"token,omitempty"`
+	Groups []string `json:"groups,omitempty"`
+}
+
+// minTokenLength rejects tokens that are easy to guess.
+const minTokenLength = 16
 
 // CreateConfig creates the default plugin configuration.
 func CreateConfig() *Config {
@@ -35,17 +49,24 @@ type Provider struct {
 	cancel     func()
 	server     *http.Server
 	serverAddr string
-	// Map from ip to expiration time. If time is nil, the entry never expires.
-	allowList           map[string]*time.Time
-	allowListChan       chan string
+	// Map from ip to group to expiration time.
+	allowList           map[string]map[string]time.Time
+	allowListChan       chan unlockRequest
+	tokens              []Token
+	groups              []string
 	expiration          time.Duration
 	persistenceFilepath string
 }
 
 // AllowListEntry defines a serializable entry for persisted allowlist items.
 type AllowListEntry struct {
-	IP     string     `json:"ip"`
-	Expiry *time.Time `json:"expiry,omitempty"`
+	IP     string               `json:"ip"`
+	Groups map[string]time.Time `json:"groups,omitempty"`
+}
+
+type unlockRequest struct {
+	ip     string
+	groups []string
 }
 
 // New creates a new Provider plugin.
@@ -55,10 +76,17 @@ func New(ctx context.Context, config *Config, name string) (*Provider, error) {
 		return nil, err
 	}
 
+	groups, err := collectGroups(config.Tokens)
+	if err != nil {
+		return nil, err
+	}
+
 	provider := &Provider{
 		serverAddr:          "",
-		allowList:           map[string]*time.Time{"127.0.0.1": nil},
-		allowListChan:       make(chan string, 10),
+		allowList:           map[string]map[string]time.Time{},
+		allowListChan:       make(chan unlockRequest, 10),
+		tokens:              config.Tokens,
+		groups:              groups,
 		expiration:          expiration,
 		persistenceFilepath: config.PersistenceFilepath,
 	}
@@ -70,6 +98,46 @@ func New(ctx context.Context, config *Config, name string) (*Provider, error) {
 	}
 
 	return provider, nil
+}
+
+// collectGroups validates the tokens and returns all groups they mention.
+func collectGroups(tokens []Token) ([]string, error) {
+	if len(tokens) == 0 {
+		return nil, errors.New("at least one token is required")
+	}
+
+	valid := regexp.MustCompile(`^[a-zA-Z0-9_-]+$`)
+	seen := map[string]bool{}
+	var groups []string
+	for i, t := range tokens {
+		if len(t.Token) < minTokenLength {
+			return nil, fmt.Errorf("token %d must be at least %d characters long", i+1, minTokenLength)
+		}
+		if len(t.Groups) == 0 {
+			return nil, fmt.Errorf("token %d has no groups", i+1)
+		}
+		for _, g := range t.Groups {
+			if !valid.MatchString(g) {
+				return nil, fmt.Errorf("invalid group name %q", g)
+			}
+			if !seen[g] {
+				seen[g] = true
+				groups = append(groups, g)
+			}
+		}
+	}
+	sort.Strings(groups)
+	return groups, nil
+}
+
+// groupsForToken returns the groups of the token, or nil if it is unknown.
+func (p *Provider) groupsForToken(token string) []string {
+	for _, t := range p.tokens {
+		if subtle.ConstantTimeCompare([]byte(t.Token), []byte(token)) == 1 {
+			return t.Groups
+		}
+	}
+	return nil
 }
 
 // Init the provider.
@@ -103,9 +171,8 @@ func (p *Provider) Provide(cfgChan chan<- json.Marshaler) error {
 			cfgChan <- &dynamic.JSONPayload{Configuration: configuration}
 
 			select {
-			case ip := <-p.allowListChan:
-				expiryTime := time.Now().Add(p.expiration)
-				p.allowList[ip] = &expiryTime
+			case req := <-p.allowListChan:
+				p.grant(req)
 				err = p.persistAllowList()
 				if err != nil {
 					log.Printf("Error persisting allowlist: %v", err)
@@ -123,10 +190,25 @@ func (p *Provider) Provide(cfgChan chan<- json.Marshaler) error {
 	return nil
 }
 
+func (p *Provider) grant(req unlockRequest) {
+	if p.allowList[req.ip] == nil {
+		p.allowList[req.ip] = map[string]time.Time{}
+	}
+	expiry := time.Now().Add(p.expiration)
+	for _, g := range req.groups {
+		p.allowList[req.ip][g] = expiry
+	}
+}
+
 func (p *Provider) purgeExpiredIps() {
 	now := time.Now()
-	for ip, t := range p.allowList {
-		if t != nil && now.After(*t) {
+	for ip, groups := range p.allowList {
+		for g, expiry := range groups {
+			if now.After(expiry) {
+				delete(groups, g)
+			}
+		}
+		if len(groups) == 0 {
 			delete(p.allowList, ip)
 		}
 	}
@@ -152,7 +234,10 @@ func (p *Provider) loadAllowList() error {
 	}
 
 	for _, e := range entries {
-		p.allowList[e.IP] = e.Expiry
+		// entries without groups (written by older versions) are dropped
+		if len(e.Groups) > 0 {
+			p.allowList[e.IP] = e.Groups
+		}
 	}
 	return nil
 }
@@ -164,8 +249,8 @@ func (p *Provider) persistAllowList() error {
 	}
 
 	entries := make([]AllowListEntry, 0, len(p.allowList))
-	for ip, expiry := range p.allowList {
-		entries = append(entries, AllowListEntry{IP: ip, Expiry: expiry})
+	for ip, groups := range p.allowList {
+		entries = append(entries, AllowListEntry{IP: ip, Groups: groups})
 	}
 
 	out, err := json.Marshal(entries)
@@ -179,6 +264,12 @@ func (p *Provider) persistAllowList() error {
 func (p *Provider) startServer(ctx context.Context) error {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		groups := p.groupsForToken(r.URL.Query().Get("token"))
+		if groups == nil {
+			http.Error(w, "Unauthorized", http.StatusUnauthorized)
+			return
+		}
+
 		ip := r.Header.Get("X-Real-IP")
 		if ip == "" {
 			http.Error(w, "X-Real-IP header not found", http.StatusInternalServerError)
@@ -186,7 +277,7 @@ func (p *Provider) startServer(ctx context.Context) error {
 		}
 
 		select {
-		case p.allowListChan <- ip:
+		case p.allowListChan <- unlockRequest{ip: ip, groups: groups}:
 			// do nothing
 		case <-ctx.Done():
 			// server is about to shut down -> exit immediately
@@ -195,7 +286,7 @@ func (p *Provider) startServer(ctx context.Context) error {
 
 		w.Header().Set("Content-Type", "text/plain")
 		w.WriteHeader(http.StatusOK)
-		msg := fmt.Sprintf("ip %s added to allowlist", ip)
+		msg := fmt.Sprintf("ip %s added to allowlist for %s", ip, strings.Join(groups, ", "))
 		_, _ = w.Write([]byte(msg))
 	})
 	srv := &http.Server{
@@ -226,10 +317,14 @@ func (p *Provider) startServer(ctx context.Context) error {
 	return nil
 }
 
-func (p *Provider) getAllowListSlice() []string {
-	res := make([]string, 0, len(p.allowList))
-	for ip := range p.allowList {
-		res = append(res, ip)
+func (p *Provider) getAllowListSlice(group string) []string {
+	now := time.Now()
+	// localhost is always allowed, which also keeps the list from being empty
+	res := []string{"127.0.0.1"}
+	for ip, groups := range p.allowList {
+		if ip != "127.0.0.1" && now.Before(groups[group]) {
+			res = append(res, ip)
+		}
 	}
 	sort.Strings(res)
 	return res
@@ -260,18 +355,21 @@ func (p *Provider) generateConfiguration() *dynamic.Configuration {
 		},
 	}
 
-	allowList := p.getAllowListSlice()
+	for _, group := range p.groups {
+		allowList := p.getAllowListSlice(group)
+		name := "middleware-" + group
 
-	configuration.HTTP.Middlewares["middleware"] = &dynamic.Middleware{
-		IPWhiteList: &dynamic.IPWhiteList{
-			SourceRange: allowList,
-		},
-	}
+		configuration.HTTP.Middlewares[name] = &dynamic.Middleware{
+			IPWhiteList: &dynamic.IPWhiteList{
+				SourceRange: allowList,
+			},
+		}
 
-	configuration.TCP.Middlewares["middleware"] = &dynamic.TCPMiddleware{
-		IPWhiteList: &dynamic.TCPIPWhiteList{
-			SourceRange: allowList,
-		},
+		configuration.TCP.Middlewares[name] = &dynamic.TCPMiddleware{
+			IPWhiteList: &dynamic.TCPIPWhiteList{
+				SourceRange: allowList,
+			},
+		}
 	}
 
 	return configuration

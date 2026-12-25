@@ -7,7 +7,8 @@
 # Traefik Cone Plugin
 
 This plugin manages dynamic IP allowlists.
-IPs get allowlisted by browsing a configured (hidden) endpoint and are removed after a configurable expiration time.
+IPs get allowlisted by browsing an endpoint with a token and are removed after a configurable expiration time.
+Each token grants access to its own set of groups.
 
 ## Installation
 
@@ -17,40 +18,58 @@ experimental:
   plugins:
     traefik-cone:
       moduleName: "github.com/markuspi/traefik-cone"
-      version: "v1.1.0"
+      version: "v1.2.0"
 
 providers:
   plugin:
     traefik-cone:
       # config options
       expiration: "24h"
+      # tokens need at least 16 characters, e.g. from `openssl rand -hex 24`
+      tokens:
+        - token: "<token for everything>"
+          groups: [admin, media, games]
+        - token: "<token for media and games>"
+          groups: [media, games]
+        - token: "<token for games>"
+          groups: [games]
 ```
 
 ## Usage
 
 - Create a router to expose the unlocking service `service@plugin-traefik-cone`.
 You may restrict the route to a certain subpath or add authentication middlewares.
-- Add the HTTP or TCP middleware `middleware@plugin-traefik-cone` to the routes that you want to protect.
-- All IPs that browse the unlocking service are added to the allowlist and are granted access through the middleware.
+- Add the HTTP or TCP middleware `middleware-<group>@plugin-traefik-cone` to the routes that you want to protect.
+  A middleware exists for every group that a token mentions.
+- Browsing `https://cone.example.com/?token=<token>` adds your IP to the allowlist of the token's groups.
+  Note that tokens in URLs show up in access logs.
 
 ``` yaml
 # dynamic.yaml
 http:
   routers:
     unlock-endpoint:
-      # define a hidden route to get whitelisted
-      rule: "Host(`cone.example.com`) && Path(`/M9HcGYBm4C6KSTgCoZC1`)"
+      # the route to get allowlisted
+      rule: "Host(`cone.example.com`)"
       service: "service@plugin-traefik-cone"
     
     protected-http-endpoint:
       # ...
       middlewares:
-        - "middleware@plugin-traefik-cone"
+        - "middleware-games@plugin-traefik-cone"
 
 tcp:
   routers:
     protected-tcp-endpoint:
       # ...
       middlewares:
-        - "middleware@plugin-traefik-cone" 
+        - "middleware-games@plugin-traefik-cone" 
 ```
+
+## Upgrading from v1.1
+
+v1.2.0 is not backwards compatible:
+
+- At least one entry in `tokens` is required, and unlocking needs `?token=<token>`.
+- `middleware@plugin-traefik-cone` is replaced by `middleware-<group>@plugin-traefik-cone`.
+- Previously allowlisted IPs are dropped.
