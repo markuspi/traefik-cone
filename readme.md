@@ -18,7 +18,7 @@ experimental:
   plugins:
     traefik-cone:
       moduleName: "github.com/markuspi/traefik-cone"
-      version: "v1.2.0"
+      version: "v1.3.0"
 
 providers:
   plugin:
