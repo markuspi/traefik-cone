@@ -275,6 +275,53 @@ func TestTokensGrantOnlyTheirGroups(t *testing.T) {
 	}
 }
 
+func TestTokenFromEnvironment(t *testing.T) {
+	t.Setenv("CONE_TEST_TOKEN", gamesToken)
+	t.Setenv("CONE_TEST_SHORT", "short")
+
+	config := traefik_cone.CreateConfig()
+	config.Tokens = []traefik_cone.Token{{TokenEnv: "CONE_TEST_TOKEN", Groups: []string{"games"}}}
+	provider, err := traefik_cone.New(context.Background(), config, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if config.Tokens[0].Token != "" {
+		t.Error("the secret must not be written back to the config")
+	}
+
+	cfgChan := make(chan json.Marshaler)
+	if err := provider.Provide(cfgChan); err != nil {
+		t.Fatal(err)
+	}
+	defer provider.Stop()
+
+	payload := (<-cfgChan).(*dynamic.JSONPayload)
+	req, err := http.NewRequest("GET", payload.Configuration.HTTP.Services["service"].LoadBalancer.Servers[0].URL+"?token="+gamesToken, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("X-Real-IP", "1.2.3.4")
+	resp, err := (&http.Client{Timeout: 2 * time.Second}).Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("unexpected status: %d", resp.StatusCode)
+	}
+
+	for name, token := range map[string]traefik_cone.Token{
+		"unset variable": {TokenEnv: "CONE_TEST_UNSET", Groups: []string{"games"}},
+		"short value":    {TokenEnv: "CONE_TEST_SHORT", Groups: []string{"games"}},
+		"both set":       {Token: allToken, TokenEnv: "CONE_TEST_TOKEN", Groups: []string{"games"}},
+	} {
+		config.Tokens = []traefik_cone.Token{token}
+		if _, err := traefik_cone.New(context.Background(), config, "test"); err == nil {
+			t.Errorf("%s: expected an error", name)
+		}
+	}
+}
+
 func contains(slice []string, v string) bool {
 	for _, s := range slice {
 		if s == v {
