@@ -30,8 +30,10 @@ type Config struct {
 
 // Token grants access to a set of groups.
 type Token struct {
-	Token  string   `json:"token,omitempty"`
-	Groups []string `json:"groups,omitempty"`
+	Token string `json:"token,omitempty"`
+	// TokenEnv is the name of an environment variable holding the token, as an alternative to Token.
+	TokenEnv string   `json:"tokenEnv,omitempty"`
+	Groups   []string `json:"groups,omitempty"`
 }
 
 // minTokenLength rejects tokens that are easy to guess.
@@ -76,7 +78,12 @@ func New(ctx context.Context, config *Config, name string) (*Provider, error) {
 		return nil, err
 	}
 
-	groups, err := collectGroups(config.Tokens)
+	tokens, err := resolveTokens(config.Tokens)
+	if err != nil {
+		return nil, err
+	}
+
+	groups, err := collectGroups(tokens)
 	if err != nil {
 		return nil, err
 	}
@@ -85,7 +92,7 @@ func New(ctx context.Context, config *Config, name string) (*Provider, error) {
 		serverAddr:          "",
 		allowList:           map[string]map[string]time.Time{},
 		allowListChan:       make(chan unlockRequest, 10),
-		tokens:              config.Tokens,
+		tokens:              tokens,
 		groups:              groups,
 		expiration:          expiration,
 		persistenceFilepath: config.PersistenceFilepath,
@@ -98,6 +105,24 @@ func New(ctx context.Context, config *Config, name string) (*Provider, error) {
 	}
 
 	return provider, nil
+}
+
+// resolveTokens returns the tokens with values read from the environment filled in.
+func resolveTokens(tokens []Token) ([]Token, error) {
+	res := make([]Token, 0, len(tokens))
+	for i, t := range tokens {
+		if t.TokenEnv != "" {
+			if t.Token != "" {
+				return nil, fmt.Errorf("token %d must not set both token and tokenEnv", i+1)
+			}
+			t.Token = os.Getenv(t.TokenEnv)
+			if t.Token == "" {
+				return nil, fmt.Errorf("token %d: environment variable %s is not set or empty", i+1, t.TokenEnv)
+			}
+		}
+		res = append(res, t)
+	}
+	return res, nil
 }
 
 // collectGroups validates the tokens and returns all groups they mention.
