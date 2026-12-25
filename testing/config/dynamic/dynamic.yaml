@@ -4,7 +4,7 @@ http:
       rule: Host(`127.0.0.1`)
       service: protected-service
       middlewares:
-        - middleware@plugin-traefik-cone
+        - middleware-games@plugin-traefik-cone
 
     traefik-dashboard:
       rule: Host(`127.0.0.2`)

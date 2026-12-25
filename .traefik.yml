@@ -8,3 +8,7 @@ summary: "Dynamic allowlisting of IPs for HTTP and TCP"
 
 testData:
   expiration: 5s
+  tokens:
+    - token: "example-token-replace-me"
+      groups:
+        - default
